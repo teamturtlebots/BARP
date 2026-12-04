@@ -5211,31 +5211,50 @@ function sheetsBatchUpdate(spreadsheetId, requests) {
     body: JSON.stringify({ requests }),
   });
 }
-// Deleting a tab that's already gone (e.g. another device's export just
-// removed it) isn't a problem — the goal was for it not to exist.
-async function sheetsDeleteSheetIfExists(spreadsheetId, sheetId) {
-  try {
-    await sheetsBatchUpdate(spreadsheetId, [{ deleteSheet: { sheetId } }]);
-  } catch (e) {
-    if (!/No sheet with id/i.test(e.message)) throw e;
-  }
-}
 // "Start fresh": deletes every tab in the export spreadsheet (a spreadsheet
 // must always keep at least one, so a blank placeholder holds its place
 // for a moment), recreates the standard tabs, and forgets the remembered
 // Score Data tabs — so the export rewrites everything from scratch, with
 // no leftover formatting, colors, filters, or stray tabs.
 async function resetExportSpreadsheet(spreadsheetId) {
+  try {
+    return await resetExportSpreadsheetOnce(spreadsheetId);
+  } catch (e) {
+    // The tabs changed under us (e.g. another export) — re-read and retry once.
+    if (!/already exists|No sheet with id/i.test(e.message)) throw e;
+    return resetExportSpreadsheetOnce(spreadsheetId);
+  }
+}
+async function resetExportSpreadsheetOnce(spreadsheetId) {
   const meta = await sheetsFetch(spreadsheetId);
-  const placeholder = `barp-fresh-${Date.now()}`;
-  const resp = await sheetsBatchUpdate(spreadsheetId, [{ addSheet: { properties: { title: placeholder } } }]);
-  const placeholderId = resp.replies[0].addSheet.properties.sheetId;
-  for (const s of meta.sheets) await sheetsDeleteSheetIfExists(spreadsheetId, s.properties.sheetId);
+  const newId = sheetIdMaker(meta.sheets);
+  const placeholderId = newId();
+  const wanted = ["Time Data", "Analysis", "Attachments", "Backup"];
+  const ids = {};
+  wanted.forEach((title) => { ids[title] = newId(); });
+  // Everything in ONE request, which Google applies all-or-nothing: if the
+  // phone sleeps or loses signal, the spreadsheet is either untouched or
+  // fully reset — never left with half its tabs deleted.
+  await sheetsBatchUpdate(spreadsheetId, [
+    { addSheet: { properties: { sheetId: placeholderId, title: `barp-fresh-${placeholderId}` } } },
+    ...meta.sheets.map((s) => ({ deleteSheet: { sheetId: s.properties.sheetId } })),
+    ...wanted.map((title) => ({ addSheet: { properties: { sheetId: ids[title], title } } })),
+    { deleteSheet: { sheetId: placeholderId } },
+  ]);
   await dbPut("meta", { key: "scoreDataSheetIds", value: [] });
   await writeTeamSheetsConfig({ scoreDataSheetIds: [] });
-  const ids = await ensureSheetsExist(spreadsheetId);
-  await sheetsDeleteSheetIfExists(spreadsheetId, placeholderId);
   return ids;
+}
+// Picks tab ids up front (instead of letting Google pick them) so a new tab
+// can be created and used in the same all-or-nothing request.
+function sheetIdMaker(sheets) {
+  const used = new Set(sheets.map((s) => s.properties.sheetId));
+  return () => {
+    let id;
+    do { id = 1 + Math.floor(Math.random() * 2000000000); } while (used.has(id));
+    used.add(id);
+    return id;
+  };
 }
 // Team-wide "someone is exporting right now" marker, so two devices don't
 // rewrite the same spreadsheet at the same moment (which is what left
@@ -5678,12 +5697,15 @@ async function writeScoreDataSheetOnce(spreadsheetId) {
 
   // Tab names must be unique in a spreadsheet — two chunks covering the same
   // day(s) (e.g. 20+ runs in one day) would otherwise get identical names.
+  // (Sheets ignores upper/lower case when comparing tab names, so this does too.)
   const titles = [];
+  const taken = new Set();
   for (const chunk of chunks) {
     const base = scoreDataTitleForChunk(chunk);
     let t = base, n = 2;
-    while (titles.includes(t)) t = `${base} (${n++})`;
+    while (taken.has(t.trim().toLowerCase())) t = `${base} (${n++})`;
     titles.push(t);
+    taken.add(t.trim().toLowerCase());
   }
 
   const meta = await sheetsFetch(spreadsheetId);
@@ -5708,61 +5730,71 @@ async function writeScoreDataSheetOnce(spreadsheetId) {
     const id = stored[i];
     if (id != null && titleById.has(id) && !claimed.has(id)) { claimed.add(id); sheetIds[i] = id; }
   });
+  // Next, reuse any other BARP Score Data / temporary tab (e.g. one left
+  // behind by an export that got cut off) before making brand-new tabs.
+  // Only tabs that are clearly BARP's own by name — never some other tab.
+  const isBarpScoreTab = (t) => /^Score Data\b/i.test(t) || /^barp-(new|tmp|fresh)-/.test(t);
+  const leftovers = meta.sheets.map((s) => s.properties)
+    .filter((pr) => isBarpScoreTab(pr.title) && !claimed.has(pr.sheetId))
+    .map((pr) => pr.sheetId);
+  titles.forEach((_, i) => {
+    if (sheetIds[i] == null && leftovers.length) { const id = leftovers.shift(); claimed.add(id); sheetIds[i] = id; }
+  });
+  // Any chunk still without a tab gets a new one (id picked here so it can
+  // be created in the same request as everything else).
+  const newId = sheetIdMaker(meta.sheets);
+  const newTabs = new Set();
+  titles.forEach((_, i) => {
+    if (sheetIds[i] == null) { sheetIds[i] = newId(); newTabs.add(sheetIds[i]); }
+  });
 
-  // Create tabs for any chunk still without one, under throwaway names —
-  // the rename pass below gives them their real names.
-  const toCreate = sheetIds.map((id, i) => (id == null ? i : null)).filter((i) => i != null);
-  if (toCreate.length) {
-    const stamp = Date.now();
-    const resp = await sheetsBatchUpdate(spreadsheetId, toCreate.map((i) => ({ addSheet: { properties: { title: `barp-new-${stamp}-${i}` } } })));
-    toCreate.forEach((chunkIdx, k) => {
-      const props = resp.replies[k].addSheet.properties;
-      sheetIds[chunkIdx] = props.sheetId;
-      titleById.set(props.sheetId, props.title);
-    });
-  }
-
-  // Rename what's left in steps, each its own request, so no step depends
-  // on Google applying a batch in order: first move any unrelated tab that's
-  // sitting on a name we need out of the way (normally none, since a tab
-  // with the right name was claimed above), then park our tabs on temporary
-  // names, then give them their final names.
+  // All the tab changes go out as ONE request, which Google applies in order
+  // and all-or-nothing. So if the phone sleeps, loses signal, or another
+  // export changes the tabs first, the spreadsheet is left exactly as it was
+  // (and the retry above re-reads it) — never stuck with half-renamed
+  // "barp-tmp" tabs. In order:
+  //  1. move any unrelated tab sitting on a name we need out of the way
+  //     (normally none, since a tab with the right name was claimed above)
+  //  2. park our tabs that need renaming on temporary names
+  //  3. delete leftover Score Data / temporary tabs this export doesn't use
+  //     (e.g. an old "9/6 - 9/12" tab now covered by "9/6 - 11/10")
+  //  4. create new tabs under their real names
+  //  5. give the parked tabs their real names
+  //  6. put every Score Data tab together at the front, oldest first
+  const requests = [];
   const usedTitles = new Set([...titleById.values()].map(norm));
-  const moves = [];
   titles.forEach((title) => {
     const holder = idByTitle.get(norm(title));
     if (holder != null && !sheetIds.includes(holder)) {
       let alt = `${title} (old)`, n = 2;
       while (usedTitles.has(norm(alt))) alt = `${title} (old ${n++})`;
       usedTitles.add(norm(alt));
-      moves.push({ updateSheetProperties: { properties: { sheetId: holder, title: alt }, fields: "title" } });
+      requests.push({ updateSheetProperties: { properties: { sheetId: holder, title: alt }, fields: "title" } });
     }
   });
-  const needsRename = sheetIds.map((id, i) => (titleById.get(id) !== titles[i] ? i : null)).filter((i) => i != null);
-  const parks = needsRename.map((i) => ({ updateSheetProperties: { properties: { sheetId: sheetIds[i], title: `barp-tmp-${sheetIds[i]}` }, fields: "title" } }));
-  const finals = needsRename.map((i) => ({ updateSheetProperties: { properties: { sheetId: sheetIds[i], title: titles[i] }, fields: "title" } }));
-  for (const step of [moves, parks, finals]) {
-    if (step.length) await sheetsBatchUpdate(spreadsheetId, step);
-  }
-
-  // Delete leftover Score Data tabs from earlier exports that this export
-  // doesn't use any more (e.g. an old "9/6 - 9/12" tab whose runs are now
-  // covered by "9/6 - 11/10"), so only the current set of tabs remains.
-  // Only ever tabs that are clearly BARP's own Score Data / temporary tabs
-  // by name — never a tab just because its id was remembered (a stale id
-  // could belong to some other tab by now).
+  const needsRename = sheetIds
+    .map((id, i) => (!newTabs.has(id) && titleById.get(id) !== titles[i] ? i : null))
+    .filter((i) => i != null);
+  needsRename.forEach((i) => {
+    const park = `barp-tmp-${sheetIds[i]}`;
+    if (titleById.get(sheetIds[i]) !== park) {
+      requests.push({ updateSheetProperties: { properties: { sheetId: sheetIds[i], title: park }, fields: "title" } });
+    }
+  });
   const keep = new Set(sheetIds);
-  const stale = meta.sheets
-    .map((s) => s.properties)
-    .filter((pr) => !keep.has(pr.sheetId) && (/^Score Data\b/i.test(pr.title) || /^barp-(new|tmp|fresh)-/.test(pr.title)))
-    .map((pr) => pr.sheetId);
-  for (const sheetId of stale) await sheetsDeleteSheetIfExists(spreadsheetId, sheetId);
-
-  // Keep every Score Data tab together at the front, oldest first, instead
-  // of new ones landing at the end after the other tabs.
-  await sheetsBatchUpdate(spreadsheetId, sheetIds.map((sheetId, i) => ({
-    updateSheetProperties: { properties: { sheetId, index: i }, fields: "index" },
-  })));
+  meta.sheets.map((s) => s.properties)
+    .filter((pr) => !keep.has(pr.sheetId) && isBarpScoreTab(pr.title))
+    .forEach((pr) => requests.push({ deleteSheet: { sheetId: pr.sheetId } }));
+  sheetIds.forEach((id, i) => {
+    if (newTabs.has(id)) requests.push({ addSheet: { properties: { sheetId: id, title: titles[i] } } });
+  });
+  needsRename.forEach((i) => {
+    requests.push({ updateSheetProperties: { properties: { sheetId: sheetIds[i], title: titles[i] }, fields: "title" } });
+  });
+  sheetIds.forEach((sheetId, i) => {
+    requests.push({ updateSheetProperties: { properties: { sheetId, index: i }, fields: "index" } });
+  });
+  await sheetsBatchUpdate(spreadsheetId, requests);
 
   // Remember the tab list now, before writing contents, so if anything
   // below fails the next export reuses these tabs instead of tripping on them.
