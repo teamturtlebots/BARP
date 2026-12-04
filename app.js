@@ -6206,12 +6206,24 @@ async function writeAttachmentsSheet(spreadsheetId, sheetId, onProgress) {
 
 // ---- Orchestration ----
 async function ensureSheetsExist(spreadsheetId) {
+  try {
+    return await ensureSheetsExistOnce(spreadsheetId);
+  } catch (e) {
+    // Another export created one of these tabs a moment ago — re-read and use it.
+    if (!/already exists/i.test(e.message)) throw e;
+    return ensureSheetsExistOnce(spreadsheetId);
+  }
+}
+async function ensureSheetsExistOnce(spreadsheetId) {
   const meta = await sheetsFetch(spreadsheetId);
   // "Score Data" isn't in this list — writeScoreDataSheet creates/manages its
   // own tab(s) directly (one per 10 scored runs, named by date range).
   const wanted = ["Time Data", "Analysis", "Attachments", "Backup"];
+  // Sheets ignores upper/lower case in tab names, so match the same way.
+  const byLower = {};
+  meta.sheets.forEach((s) => { byLower[s.properties.title.trim().toLowerCase()] = s.properties.sheetId; });
   const existing = {};
-  meta.sheets.forEach((s) => { existing[s.properties.title] = s.properties.sheetId; });
+  wanted.forEach((name) => { const id = byLower[name.toLowerCase()]; if (id != null) existing[name] = id; });
   const toCreate = wanted.filter((name) => !(name in existing));
   if (toCreate.length) {
     const resp = await sheetsBatchUpdate(spreadsheetId, toCreate.map((title) => ({ addSheet: { properties: { title } } })));
@@ -6238,46 +6250,55 @@ let sheetsExportInProgress = false;
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && sheetsExportInProgress && !sheetsExportWakeLock) acquireExportWakeLock();
 });
+// The tab's id as the spreadsheet has it right now, creating the tab if it's
+// missing. Looked up just before each tab is written (not once at the start)
+// so a tab that got deleted or recreated mid-export — e.g. by an export on
+// another device — is found again instead of failing with "No grid with id".
+async function currentTabId(spreadsheetId, title) {
+  const ids = await ensureSheetsExist(spreadsheetId);
+  return ids[title];
+}
 document.getElementById("btn-sheets-export").addEventListener("click", async () => {
+  // Block a second tap right away — before any of the slow checks below —
+  // so one device can never run two exports over each other.
+  if (sheetsExportInProgress) return;
   let spreadsheetId = state.sheets.spreadsheetId;
   if (!spreadsheetId) { showErrorBanner("Connect Google Sheets first."); return; }
   const statusEl = document.getElementById("sheets-export-status");
   const btn = document.getElementById("btn-sheets-export");
   const freshBox = document.getElementById("sheets-export-fresh");
   const fresh = !!freshBox?.checked;
-  if (fresh && !confirm("Start fresh: this deletes EVERY tab in the export spreadsheet (including any tabs or formatting added by hand) and rewrites it all from the app. Continue?")) return;
-  const busySince = await otherDeviceExportingSince();
+  sheetsExportInProgress = true;
+  btn.disabled = true;
+  const cancelStart = () => { sheetsExportInProgress = false; btn.disabled = false; };
+  if (fresh && !confirm("Start fresh: this deletes EVERY tab in the export spreadsheet (including any tabs or formatting added by hand) and rewrites it all from the app. Continue?")) { cancelStart(); return; }
+  let busySince = null;
+  try { busySince = await otherDeviceExportingSince(); } catch (e) { /* can't check — go ahead */ }
   if (busySince) {
     const mins = Math.max(1, Math.round((Date.now() - busySince) / 60000));
-    if (!confirm(`Another device started exporting ${mins} min ago and may still be going. Exporting from two devices at once can mix up the tabs. Export anyway?`)) return;
+    if (!confirm(`Another device started exporting ${mins} min ago and may still be going. Exporting from two devices at once can mix up the tabs. Export anyway?`)) { cancelStart(); return; }
   }
-  btn.disabled = true;
-  sheetsExportInProgress = true;
   await acquireExportWakeLock();
   try {
     await setExportLock(true);
     statusEl.textContent = "Checking export sheet…";
     spreadsheetId = await verifyOrRecreateSpreadsheet(spreadsheetId, statusEl);
-    let sheetIds;
     if (fresh) {
       statusEl.textContent = "Starting fresh — clearing the export sheet…";
-      sheetIds = await resetExportSpreadsheet(spreadsheetId);
-    } else {
-      statusEl.textContent = "Setting up sheets…";
-      sheetIds = await ensureSheetsExist(spreadsheetId);
+      await resetExportSpreadsheet(spreadsheetId);
     }
     statusEl.textContent = "Writing Time Data…";
-    await writeTimeDataSheet(spreadsheetId, sheetIds["Time Data"]);
+    await writeTimeDataSheet(spreadsheetId, await currentTabId(spreadsheetId, "Time Data"));
     statusEl.textContent = "Writing Score Data…";
     await writeScoreDataSheet(spreadsheetId);
     statusEl.textContent = "Writing Analysis…";
-    await writeAnalysisSheet(spreadsheetId, sheetIds["Analysis"]);
+    await writeAnalysisSheet(spreadsheetId, await currentTabId(spreadsheetId, "Analysis"));
     statusEl.textContent = "Writing Attachments (uploading photos)…";
-    await writeAttachmentsSheet(spreadsheetId, sheetIds["Attachments"], (done, total) => {
+    await writeAttachmentsSheet(spreadsheetId, await currentTabId(spreadsheetId, "Attachments"), (done, total) => {
       statusEl.textContent = `Writing Attachments — photo ${done}/${total}…`;
     });
     statusEl.textContent = "Writing Backup…";
-    await writeBackupSheet(spreadsheetId, sheetIds["Backup"]);
+    await writeBackupSheet(spreadsheetId, await currentTabId(spreadsheetId, "Backup"));
     statusEl.textContent = `Exported ${new Date().toLocaleTimeString()}.`;
   } catch (e) {
     statusEl.textContent = "Export failed.";
