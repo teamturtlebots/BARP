@@ -1,5 +1,5 @@
 // Bump this when you change any cached file so phones pick up the update.
-const CACHE_NAME = "barp-v72";
+const CACHE_NAME = "barp-v73";
 const ASSETS = [
   "./",
   "./index.html",
@@ -40,6 +40,14 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET") return;
   const url = new URL(event.request.url);
+  // Only cache this app's own files plus the fixed-version libraries it
+  // loads from CDNs (so it still opens offline). Everything else — Google
+  // Sheets/Drive API calls, Firebase data, photos — goes straight to the
+  // network untouched. Caching those served stale answers forever, e.g. an
+  // old list of the export spreadsheet's tabs, which broke the Sheets export
+  // with "already exists" / "No sheet with id" errors.
+  const CACHEABLE_CDNS = ["https://www.gstatic.com", "https://cdn.jsdelivr.net"];
+  if (url.origin !== self.location.origin && !CACHEABLE_CDNS.includes(url.origin)) return;
   const isAppShell = url.origin === self.location.origin && APP_SHELL.some((p) => url.pathname.endsWith(p.replace("./", "")) || (p === "./" && (url.pathname === "/" || url.pathname.endsWith("/"))));
 
   if (isAppShell) {
