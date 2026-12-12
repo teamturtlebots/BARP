@@ -514,12 +514,30 @@ function unflattenScoreState(flat) {
 // Called right before every save during a guided run.
 function recordScoreChanges() {
   const gr = state.guidedRun;
-  if (!gr || !Array.isArray(gr.run.scoreLog) || gr.run.finishedAt) return;
+  if (!gr || !Array.isArray(gr.run.scoreLog)) return;
+  if (gr.run.finishedAt) { recordPostRunChanges(gr.run); return; }
   const now = flattenScoreState(gr.run);
   const prev = gr.loggedFlat || {};
   const ms = Date.now() - gr.matchStartTs;
   Object.keys(now).forEach((k) => { if (prev[k] !== now[k]) gr.run.scoreLog.push({ ms, k, v: now[k] }); });
   gr.loggedFlat = now;
+}
+// Changes made after the clock stopped (Final Overview, saved-run editor)
+// are logged too, so they show up in the "last task counted" picker in the
+// order they were entered — tasks, precision tokens, spider and snail alike.
+// They're marked p:1 and timed a hair after the run's end (a millionth of a
+// ms apart per entry), so they always sort after everything scored while the
+// clock ran and, for a run that ended before 2:30, still fall inside it.
+function recordPostRunChanges(run) {
+  if (!runHasAdjustableCutoff(run)) return;
+  const logged = { ...run.scoreLogBase };
+  run.scoreLog.forEach((e) => { logged[e.k] = e.v; });
+  const now = flattenScoreState(run);
+  const changed = Object.keys(now).filter((k) => (logged[k] ?? null) !== (now[k] ?? null));
+  if (!changed.length) return;
+  const latest = run.scoreLog.reduce((mx, e) => Math.max(mx, e.ms || 0), run.totalTimeMs || 0);
+  const ms = latest + 0.000001;
+  changed.forEach((k) => run.scoreLog.push({ ms, k, v: now[k] ?? null, p: 1 }));
 }
 function runTimedCutoffMs(run) { return run.timedCutoffMs ?? MATCH_LENGTH_MS; }
 function runHasAdjustableCutoff(run) { return Array.isArray(run.scoreLog) && !!run.scoreLogBase; }
@@ -529,7 +547,10 @@ function runTimedState(run) {
   if (runHasAdjustableCutoff(run)) {
     const cutoff = runTimedCutoffMs(run);
     const elapsed = run.finishedAt ? (run.totalTimeMs ?? 0) : (Date.now() - (run.startedAt || 0));
-    if (elapsed <= cutoff) return null;
+    // Nothing happened after the cutoff — the whole run counts. (A cutoff
+    // picked on something entered after the run still leaves out anything
+    // entered after *that*.)
+    if (elapsed <= cutoff && !run.scoreLog.some((e) => e.ms > cutoff)) return null;
     const flat = { ...run.scoreLogBase };
     run.scoreLog.forEach((e) => { if (e.ms <= cutoff) flat[e.k] = e.v; });
     if (run.finishedAt) applyPostRunEditsBeforeCutoff(run, flat, cutoff);
@@ -562,9 +583,11 @@ function applyPostRunEditsBeforeCutoff(run, flat, cutoff) {
     if (pos != null && pos > cutoffPos) cutoffPos = pos;
   });
   if (cutoffPos < 0) return;
-  // What the log says each value ended up as, vs. what it actually is now.
+  // What each value was when the clock stopped, vs. what it actually is now.
+  // (Entries logged after the run, p:1, are left out here on purpose: those
+  // are exactly the late entries this rule is about.)
   const logged = { ...run.scoreLogBase };
-  run.scoreLog.forEach((e) => { logged[e.k] = e.v; });
+  run.scoreLog.forEach((e) => { if (!e.p) logged[e.k] = e.v; });
   const now = flattenScoreState(run);
   Object.keys(now).forEach((k) => {
     if (!k.startsWith("t:") || (logged[k] ?? null) === (now[k] ?? null)) return;
@@ -606,7 +629,7 @@ function scoreEventGroups(run) {
   (run.scoreLog || []).forEach((e) => {
     const last = groups[groups.length - 1];
     if (last && last.ms === e.ms) last.labels.push(scoreEventLabel(e));
-    else groups.push({ ms: e.ms, labels: [scoreEventLabel(e)] });
+    else groups.push({ ms: e.ms, post: !!e.p, labels: [scoreEventLabel(e)] });
   });
   return groups;
 }
@@ -626,6 +649,7 @@ function timedCutoffControlHTML(run) {
   const cur = lastIdx >= 0 ? groups[lastIdx] : null;
   const next = groups[lastIdx + 1];
   const where = (ms) => (ms <= MATCH_LENGTH_MS ? "before" : "after");
+  const timeOf = (g) => (g.post ? "after the run" : fmtDuration(g.ms));
   return `<div class="gfs-section cutoff-section">
     <h3>Official time cutoff</h3>
     <p class="empty-sub cutoff-hint">Use the arrows to pick the last task done before the real 2:30 buzzer. Anything after it only counts toward the final score.</p>
@@ -634,10 +658,10 @@ function timedCutoffControlHTML(run) {
       <div class="cutoff-current">
         <div class="cutoff-current-tag">Last task counted &middot; ${lastIdx + 1} of ${groups.length}</div>
         ${cur
-          ? `<div class="cutoff-current-main"><span class="cutoff-row-time">${fmtDuration(cur.ms)}</span> ${cur.labels.map(esc).join("<br>")}</div>
-             <div class="cutoff-current-sub">${where(cur.ms)} ${fmtDuration(MATCH_LENGTH_MS)} on this app's clock</div>`
+          ? `<div class="cutoff-current-main"><span class="cutoff-row-time">${timeOf(cur)}</span> ${cur.labels.map(esc).join("<br>")}</div>
+             <div class="cutoff-current-sub">${cur.post ? "entered after the clock stopped" : `${where(cur.ms)} ${fmtDuration(MATCH_LENGTH_MS)} on this app's clock`}</div>`
           : `<div class="cutoff-current-main">Nothing &mdash; the buzzer went before any task</div>`}
-        ${next ? `<div class="cutoff-current-next">Next (not counted): ${fmtDuration(next.ms)} ${esc(next.labels[0])}${next.labels.length > 1 ? " …" : ""}</div>` : ""}
+        ${next ? `<div class="cutoff-current-next">Next (not counted): ${timeOf(next)} ${esc(next.labels[0])}${next.labels.length > 1 ? " …" : ""}</div>` : ""}
       </div>
       <button type="button" class="cutoff-arrow" data-dir="1" title="Later task" ${lastIdx >= groups.length - 1 ? "disabled" : ""}>&#9654;</button>
     </div>
@@ -1946,9 +1970,40 @@ async function loadMissions() {
   state.missions.forEach((m) => { if (!m.tasks) m.tasks = []; if (m.taskSeq === undefined) m.taskSeq = 0; });
   let anyChanged = false;
   for (const m of state.missions) {
-    if (syncMissionFromBank(m)) { await dbPut("missions", m); anyChanged = true; }
+    const synced = syncMissionFromBank(m);
+    const added = autoAddNewBankTasks(m);
+    if (synced || added) { await dbPut("missions", m); anyChanged = true; }
   }
   if (anyChanged) syncToTeamDrive();
+}
+// Season tasks added after the team had already set up its Runs. Each one is
+// added once, right after its "anchor" task, to whichever Run's copy of the
+// mission has that anchor — so it shows up without anyone re-adding the
+// mission. The added task gets a fixed id (mission id + bank task id), so two
+// devices doing this at the same moment produce the exact same record
+// instead of two copies. m.autoAddedBankTasks remembers it was done, so
+// removing the task from a Run afterwards keeps it removed.
+const AUTO_ADD_BANK_TASKS = [
+  { bankTaskId: "sm-2-t1", after: "sm-2-t0" }, // Exploding Seeds: seed collected (tracking only)
+  { bankTaskId: "sm-9-t3", after: "sm-9-t2" }, // Research Platform: seed collected (tracking only)
+];
+function autoAddNewBankTasks(m) {
+  let changed = false;
+  for (const { bankTaskId, after } of AUTO_ADD_BANK_TASKS) {
+    if ((m.autoAddedBankTasks || []).includes(bankTaskId)) continue;
+    const tasks = m.tasks || [];
+    const anchorIdx = tasks.findIndex((t) => !t.deleted && t.bankTaskId === after);
+    if (anchorIdx < 0) continue; // this copy doesn't do that part of the mission
+    m.autoAddedBankTasks = [...(m.autoAddedBankTasks || []), bankTaskId];
+    changed = true;
+    // Already on some Run (added by hand, or sitting in the trash) — leave it.
+    if (state.missions.some((x) => (x.tasks || []).some((t) => t.bankTaskId === bankTaskId))) continue;
+    const bt = SEASON_MISSIONS.flatMap((bm) => bm.tasks).find((t) => t.id === bankTaskId);
+    if (!bt) continue;
+    tasks.splice(anchorIdx + 1, 0, { ...JSON.parse(JSON.stringify(bt)), id: `${m.id}-${bankTaskId}`, bankTaskId });
+    m.tasks = tasks;
+  }
+  return changed;
 }
 // Assigned missions are deep-copied from SEASON_MISSIONS when picked (see
 // openPickMissionTasksModal) so each Run's copy can be scored independently,
@@ -1995,6 +2050,7 @@ const SEASON_MISSIONS = [
   ] },
   { id: "sm-2", number: 2, name: "Exploding Seeds", tasks: [
     { id: "sm-2-t0", name: "Seeds no longer touching the stalk (each)", type: "number", max: 3, pointsPerUnit: 10 }, // exact seed count unclear — verify max
+    { id: "sm-2-t1", name: "Seed collected (tracking only)", type: "bool", points: 0 },
   ] },
   { id: "sm-3", number: 3, name: "Flip the Rock", tasks: [
     { id: "sm-3-t0", name: "Research flag is down", type: "bool", points: 20 },
@@ -2021,6 +2077,7 @@ const SEASON_MISSIONS = [
     { id: "sm-9-t0", name: "Research platform raised", type: "bool", points: 10 },
     { id: "sm-9-t1", name: "Camera trap deployed", type: "bool", points: 10 },
     { id: "sm-9-t2", name: "The seed is no longer touching the tree", type: "bool", points: 10 },
+    { id: "sm-9-t3", name: "Seed collected (tracking only)", type: "bool", points: 0 },
   ] },
   // Mission 10 isn't assigned to a Run like the others — it's tracked
   // automatically per-run (like Precision Tokens) via the spider/snail
@@ -3034,10 +3091,15 @@ function shortMonthDay(ts) {
   return `${SHORT_MONTHS[d.getMonth()]} ${d.getDate()}`;
 }
 function runDisplayLabel(run) {
+  // A name typed in the saved-run editor (e.g. "Regionals #1") replaces the
+  // automatic one everywhere, including the Sheets export.
+  const custom = String(run?.customName || "").trim();
+  if (custom) return custom;
   if (!run || !run.startedAt) return run?.label || "Game Run";
   const dayKey = new Date(run.startedAt).toDateString();
+  // Custom-named runs don't take up a "#n" slot, so the rest stay 1, 2, 3…
   const sameDay = state.runs
-    .filter((r) => r.startedAt && new Date(r.startedAt).toDateString() === dayKey)
+    .filter((r) => r.startedAt && !String(r.customName || "").trim() && new Date(r.startedAt).toDateString() === dayKey)
     .sort((a, b) => a.startedAt - b.startedAt || String(a.id).localeCompare(String(b.id)));
   const idx = sameDay.findIndex((r) => r.id === run.id);
   // A run that isn't in state.runs (e.g. one just started, or deleted) goes after the rest.
@@ -3646,6 +3708,10 @@ function renderGuidedOverview() {
 
 function renderOverviewBody() {
   const { run } = state.guidedRun;
+  // Log the tap first, so the "last task counted" picker drawn below already
+  // includes it (while the clock runs it's a normal timed entry; after the
+  // run it's logged as entered-after-the-run — see recordPostRunChanges).
+  recordScoreChanges();
   const body = document.getElementById("gfs-overview-body");
   const inspectionOn = !!run.equipmentInspectionPassed;
   const tokensLeft = run.precisionTokensRemaining ?? 0;
@@ -3688,7 +3754,6 @@ function renderOverviewBody() {
   bindOverviewEvents();
   bindTimedCutoffControl("#gfs-overview-body", run, () => { updateOverviewTotal(); dbPut("runs", run); });
   updateOverviewTotal();
-  recordScoreChanges(); // only logs while the clock is still running (plain scoring mode)
   dbPut("runs", run); // every overview tap re-renders through here — save it as it happens
 }
 
@@ -4112,6 +4177,9 @@ function renderBreakdownTabs() {
 
 function renderBreakdownScoresTab() {
   const { run, editing } = state.breakdown;
+  // Same as the Final Overview: score changes made here show up in the
+  // "last task counted" picker. (✕ throws these entries away with the edit.)
+  if (editing) recordPostRunChanges(run);
   const body = document.getElementById("brk-body");
   const inspectionOn = !!run.equipmentInspectionPassed;
   const tokensLeft = run.precisionTokensRemaining ?? 0;
@@ -4149,12 +4217,76 @@ function renderBreakdownScoresTab() {
     </div>`;
   }).join("");
   body.className = "gfs-body" + (editing ? "" : " brk-readonly");
-  body.innerHTML = (editing ? timedCutoffControlHTML(run) : "") + bonusHTML + sectionsHTML;
+  body.innerHTML = (editing ? runDetailsEditorHTML(run) + timedCutoffControlHTML(run) : "") + bonusHTML + sectionsHTML;
   if (editing) bindBreakdownEditEvents();
+}
+
+// ---- Saved-run editor: name, date and time ----
+// For a run scored later than it happened (e.g. competition scores entered
+// afterwards): give it a name like "Regionals #1" and the real date/time.
+// Blank name = the automatic "Dec. 6 #2" style name, same as always.
+const pad2 = (n) => String(n).padStart(2, "0");
+function localDateValue(ts) { const d = new Date(ts); return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; }
+function localTimeValue(ts) { const d = new Date(ts); return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`; }
+function autoRunLabel(run) { return runDisplayLabel({ ...run, customName: "" }); }
+function runDetailsEditorHTML(run) {
+  const start = run.startedAt || Date.now();
+  return `<div class="gfs-section run-details-section">
+    <h3>Game run details</h3>
+    <label class="field"><span class="run-details-label">Name</span>
+      <input type="text" class="text-input" id="brk-run-name" maxlength="60" placeholder="${esc(autoRunLabel(run))}" value="${esc(run.customName || "")}"></label>
+    <div class="run-filter-row run-details-row">
+      <label class="field"><span class="run-details-label">Date</span><input type="date" class="text-input" id="brk-run-date" value="${localDateValue(start)}"></label>
+      <label class="field"><span class="run-details-label">Time</span><input type="time" class="text-input" id="brk-run-time" value="${localTimeValue(start)}"></label>
+    </div>
+    <p class="empty-sub">Leave the name blank to use the automatic one. Change the date and time if this game run was scored later than it actually happened.</p>
+  </div>`;
+}
+// Moves the whole run to a new start time: every stored clock time on it
+// shifts by the same amount, so its timings and 2:30 mark stay intact.
+function shiftRunStart(run, newStart) {
+  const delta = newStart - (run.startedAt || newStart);
+  if (!delta) return;
+  run.startedAt = newStart;
+  if (run.finishedAt) run.finishedAt += delta;
+  if (run.timeExpiredAt) run.timeExpiredAt += delta;
+  (run.missionTimings || []).forEach((t) => {
+    if (t.startTs != null) t.startTs += delta;
+    if (t.endTs != null) t.endTs += delta;
+  });
+  run.date = new Date(newStart).toLocaleDateString();
+}
+function bindRunDetailsEditor(run) {
+  const nameEl = document.getElementById("brk-run-name");
+  const dateEl = document.getElementById("brk-run-date");
+  const timeEl = document.getElementById("brk-run-time");
+  if (!nameEl || !dateEl || !timeEl) return;
+  const refreshLabels = () => {
+    const badge = document.querySelector("#guided-fullscreen .guided-phase-badge");
+    if (badge) badge.textContent = runDisplayLabel(run);
+    nameEl.placeholder = autoRunLabel(run);
+  };
+  nameEl.addEventListener("input", () => {
+    if (nameEl.value.trim()) run.customName = nameEl.value;
+    else delete run.customName;
+    refreshLabels();
+  });
+  const applyDateTime = () => {
+    const [y, mo, d] = dateEl.value.split("-").map(Number);
+    const [h, mi] = timeEl.value.split(":").map(Number);
+    if (!y || !mo || !d || Number.isNaN(h) || Number.isNaN(mi)) return; // half-typed — wait for a full value
+    const old = new Date(run.startedAt || Date.now());
+    // Keep the original seconds, so re-saving the same time moves nothing.
+    shiftRunStart(run, new Date(y, mo - 1, d, h, mi, old.getSeconds(), old.getMilliseconds()).getTime());
+    refreshLabels();
+  };
+  dateEl.addEventListener("change", applyDateTime);
+  timeEl.addEventListener("change", applyDateTime);
 }
 
 function bindBreakdownEditEvents() {
   const { run } = state.breakdown;
+  bindRunDetailsEditor(run);
   document.querySelectorAll('#brk-body [data-special="inspection"]').forEach((btn) => {
     btn.addEventListener("click", () => { run.equipmentInspectionPassed = btn.dataset.val === "yes"; renderBreakdownScoresTab(); refreshBreakdownTotal(); });
   });
@@ -6382,6 +6514,59 @@ async function performFirestoreSync() {
   }
   await Promise.all(writes);
 }
+// Takes one record from the cloud and keeps whichever copy is newer.
+// Returns "changed" (the cloud's copy was saved here), "repush" (this
+// device's copy is newer — it should go back up), or null (nothing to do).
+// Shared by the live listeners and pull-to-refresh, so both follow the
+// exact same rules.
+async function mergeRemoteRecord(storeName, remote, known) {
+  if (!remote || remote.id == null) return null;
+  const remoteAt = remote.updatedAt || 0;
+  known.set(String(remote.id), remoteAt);
+  const local = await dbGet(storeName, remote.id);
+  if (local) {
+    const localAt = local.updatedAt || 0;
+    // Newest copy wins. If this device's copy is newer (edited while
+    // offline, or a teammate's device pushed something stale), keep
+    // it and send it back up to fix the cloud.
+    if (localAt > remoteAt) return "repush";
+    if (localAt === remoteAt && recordsMatch(local, remote)) return null; // already have exactly this
+    if (localAt === 0 && remoteAt === 0) {
+      // Both copies are from before updatedAt existed — fall back to
+      // the old rule: don't let an older copy undo a delete/restore.
+      if (local.deleted && !remote.deleted && (local.deletedAt || 0) > (remote.restoredAt || 0)) return "repush";
+      if (!local.deleted && remote.deleted && (local.restoredAt || 0) > (remote.deletedAt || 0)) return "repush";
+    }
+  }
+  await dbPutRaw(storeName, remote); // as-is: it's the cloud's change, not a new local one
+  return "changed";
+}
+// Pull-to-refresh: send up anything this device hasn't pushed yet, then
+// read every collection straight from the server (not Firestore's local
+// cache) and merge it in with the same newest-wins rules as the live
+// listeners. Gives up quietly after `timeoutMs` (e.g. no signal) — the live
+// listeners keep syncing on their own either way.
+async function syncNowWithServer(timeoutMs = 8000) {
+  if (!state.firebaseUser || !window.firebaseDb || !syncReady()) return;
+  const { collection, getDocsFromServer } = window.firebaseFns;
+  const work = (async () => {
+    // Push first (waiting out any push already running), so nothing made on
+    // this device is lost when the page reloads straight after.
+    while (driveSyncInFlight) await new Promise((r) => setTimeout(r, 100));
+    driveSyncInFlight = true;
+    try { await performFirestoreSync(); } finally {
+      driveSyncInFlight = false;
+      if (driveSyncQueued) { driveSyncQueued = false; syncToTeamDrive(); }
+    }
+    if (!getDocsFromServer) return;
+    for (const storeName of FIRESTORE_COLLECTIONS) {
+      const known = cloudUpdatedAt[storeName] || (cloudUpdatedAt[storeName] = new Map());
+      const snap = await getDocsFromServer(collection(window.firebaseDb, storeName));
+      for (const d of snap.docs) await mergeRemoteRecord(storeName, d.data(), known);
+    }
+  })();
+  await Promise.race([work.catch(() => {}), new Promise((r) => setTimeout(r, timeoutMs))]);
+}
 // Live listeners: a teammate's change lands here automatically, no polling.
 // This also fires once immediately with everything already in the
 // collection (Firestore's normal snapshot behavior), which is what pulls in
@@ -6398,27 +6583,9 @@ function startFirestoreListeners() {
       for (const change of snapshot.docChanges()) {
         if (change.type === "removed") continue; // deletes are soft-deletes stored as normal docs, not real Firestore removals
         if (change.doc.metadata?.hasPendingWrites) continue; // just our own push echoing back
-        const remote = change.doc.data();
-        if (!remote || remote.id == null) continue;
-        const remoteAt = remote.updatedAt || 0;
-        known.set(String(remote.id), remoteAt);
-        const local = await dbGet(storeName, remote.id);
-        if (local) {
-          const localAt = local.updatedAt || 0;
-          // Newest copy wins. If this device's copy is newer (edited while
-          // offline, or a teammate's device pushed something stale), keep
-          // it and send it back up to fix the cloud.
-          if (localAt > remoteAt) { repush = true; continue; }
-          if (localAt === remoteAt && recordsMatch(local, remote)) continue; // already have exactly this
-          if (localAt === 0 && remoteAt === 0) {
-            // Both copies are from before updatedAt existed — fall back to
-            // the old rule: don't let an older copy undo a delete/restore.
-            if (local.deleted && !remote.deleted && (local.deletedAt || 0) > (remote.restoredAt || 0)) { repush = true; continue; }
-            if (!local.deleted && remote.deleted && (local.restoredAt || 0) > (remote.deletedAt || 0)) { repush = true; continue; }
-          }
-        }
-        await dbPutRaw(storeName, remote); // as-is: it's the cloud's change, not a new local one
-        changed = true;
+        const result = await mergeRemoteRecord(storeName, change.doc.data(), known);
+        if (result === "repush") repush = true;
+        else if (result === "changed") changed = true;
       }
       const firstSnapshot = !listenersReady.has(storeName);
       listenersReady.add(storeName);
@@ -6577,10 +6744,16 @@ async function loadInteractiveIterationsSetting() {
   window.addEventListener("touchend", () => {
     if (startY == null) return;
     if (pull >= THRESHOLD * 0.75) {
+      startY = null; // ignore further touches while this runs
       el.classList.add("is-refreshing");
       el.querySelector(".ptr-icon").innerHTML = "&#8635;";
-      el.querySelector(".ptr-text").textContent = "Refreshing…";
-      setTimeout(() => location.reload(), 150);
+      el.querySelector(".ptr-text").textContent = state.firebaseUser ? "Syncing…" : "Refreshing…";
+      // Sync with the team's cloud data first (push this device's changes,
+      // pull everyone else's), then reload so app updates load too.
+      syncNowWithServer().finally(() => {
+        el.querySelector(".ptr-text").textContent = "Refreshing…";
+        setTimeout(() => location.reload(), 150);
+      });
       return;
     }
     reset();

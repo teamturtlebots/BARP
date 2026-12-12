@@ -998,3 +998,9 @@ input[type="checkbox"].switch:checked::after { transform: translateX(18px); }
 .cutoff-footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .cutoff-footer .cutoff-summary { font-size: 0.9rem; color: var(--ink-deep); }
 
+
+/* --- Saved-run editor: name, date and time --- */
+.run-details-label { display: block; font-size: 0.72rem; color: var(--text-soft); text-transform: uppercase; letter-spacing: 0.03em; margin-bottom: 4px; }
+.run-details-section .text-input { width: 100%; }
+.run-details-row { margin-bottom: 8px; }
+.run-details-row input[type="time"] { -webkit-appearance: none; appearance: none; }
