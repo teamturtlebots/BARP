@@ -1004,3 +1004,9 @@ input[type="checkbox"].switch:checked::after { transform: translateX(18px); }
 .run-details-section .text-input { width: 100%; }
 .run-details-row { margin-bottom: 8px; }
 .run-details-row input[type="time"] { -webkit-appearance: none; appearance: none; }
+
+/* --- "This copy is out of date" banner (sync paused until reload) --- */
+.outdated-banner { position: fixed; left: 12px; right: 12px; bottom: calc(12px + env(safe-area-inset-bottom, 0px)); z-index: 3000; display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-radius: 12px; background: var(--ink-deep); color: var(--paper); box-shadow: 0 6px 24px rgba(0, 0, 0, 0.3); font-size: 0.9rem; line-height: 1.35; }
+.outdated-banner[hidden] { display: none; }
+.outdated-banner span { flex: 1; min-width: 0; }
+.outdated-banner .btn { flex: none; }

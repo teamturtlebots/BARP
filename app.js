@@ -1,9 +1,24 @@
 /* BARP — Bobot Attachment & Run Progress. vanilla JS, IndexedDB-backed, offline-first PWA. */
 
 // ---------- Service worker ----------
+// A page left open for days keeps running the code it loaded with, even after
+// a new version is published. So: check for a new version whenever the app
+// comes back to the screen, and once one has installed, this page counts as
+// out of date (stops uploading, asks to reload) — see appIsOutdated().
+let swUpdateReady = false;
 if ("serviceWorker" in navigator) {
+  const hadController = !!navigator.serviceWorker.controller; // false on the very first install — that's not an update
   window.addEventListener("load", () => {
-    navigator.serviceWorker.register("sw.js").catch(() => {});
+    navigator.serviceWorker.register("sw.js").then((reg) => {
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") reg.update().catch(() => {});
+      });
+    }).catch(() => {});
+  });
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (!hadController) return;
+    swUpdateReady = true;
+    if (typeof renderOutdatedBanner === "function") renderOutdatedBanner();
   });
 }
 
@@ -94,9 +109,19 @@ async function dbGet(store, key) { const t = await tx([store], "readonly"); retu
 // one of their records is stamped with updatedAt, which is how team sync
 // decides which copy is newest (see startFirestoreListeners).
 const SYNCED_STORES = new Set(["attachments", "entries", "runGroups", "missions", "runs"]);
+// Same content, ignoring sync bookkeeping (updatedAt, syncAt) and key order
+// (Firestore hands fields back in its own order, so a plain JSON compare
+// called identical records "different").
 function recordsMatch(a, b) {
-  const strip = (k, v) => (k === "updatedAt" ? undefined : v);
-  return JSON.stringify(a, strip) === JSON.stringify(b, strip);
+  return stableJSON(a) === stableJSON(b);
+}
+function stableJSON(v) {
+  if (Array.isArray(v)) return `[${v.map((x) => (x === undefined ? "null" : stableJSON(x))).join(",")}]`;
+  if (v && typeof v === "object") {
+    return `{${Object.keys(v).filter((k) => k !== "updatedAt" && k !== "syncAt" && v[k] !== undefined).sort()
+      .map((k) => `${JSON.stringify(k)}:${stableJSON(v[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(v) ?? "null";
 }
 async function dbPutRaw(store, value) { const t = await tx([store], "readwrite"); return reqToPromise(t.objectStore(store).put(value)); }
 // Saves a local change. For synced stores, a write that changes nothing is
@@ -5204,6 +5229,7 @@ function initFirebaseAuth() {
     renderGoogleSignInStatus();
     if (user && !firestoreListenersStarted) {
       firestoreListenersStarted = true;
+      startAppVersionWatch();
       startFirestoreListeners();
       purgeOldTrash(); // re-run now that state.firebaseUser is actually set, so the Firestore-side purge (which was skipped at page load, before sign-in resolved) gets a chance to run
     }
@@ -5331,8 +5357,8 @@ async function sheetsFetch(path, options = {}) {
   }
   return res.json();
 }
-function sheetsValuesUpdate(spreadsheetId, range, values) {
-  return sheetsFetch(`${spreadsheetId}/values/${encodeURIComponent(range)}?valueInputOption=USER_ENTERED`, {
+function sheetsValuesUpdate(spreadsheetId, range, values, inputOption = "USER_ENTERED") {
+  return sheetsFetch(`${spreadsheetId}/values/${encodeURIComponent(range)}?valueInputOption=${inputOption}`, {
     method: "PUT",
     body: JSON.stringify({ range, values }),
   });
@@ -5464,7 +5490,7 @@ async function writeTeamSheetsConfig(patch) {
   if (!state.firebaseUser || !window.firebaseDb) return;
   try {
     const { doc, collection, setDoc } = window.firebaseFns;
-    await setDoc(doc(collection(window.firebaseDb, "teamConfig"), TEAM_SHEETS_CONFIG_DOC_ID), { ...patch, updatedAt: Date.now() }, { merge: true });
+    await setDoc(doc(collection(window.firebaseDb, "teamConfig"), TEAM_SHEETS_CONFIG_DOC_ID), forCloud({ ...patch, updatedAt: Date.now() }), { merge: true });
   } catch (e) { /* best-effort — local write still happened, this device just won't have shared it yet */ }
 }
 // Checks the team's shared spreadsheet id before falling back to whatever
@@ -6075,10 +6101,13 @@ async function writeBackupSheet(spreadsheetId, sheetId) {
   // Written in batches rather than one giant values.update — keeps each
   // request well under the API's practical payload size, which a large
   // photo library's worth of JSON could otherwise blow past.
+  // Written as RAW (plain text): with the normal typed-in handling, any piece
+  // that happened to start with "+", "=" or "-" (common in photo data) was
+  // read as a formula and saved as "#ERROR!", silently corrupting the backup.
   const BATCH_ROWS = 200;
   for (let i = 0; i < chunks.length; i += BATCH_ROWS) {
     const slice = chunks.slice(i, i + BATCH_ROWS).map((c) => [c]);
-    await sheetsValuesUpdate(spreadsheetId, `'Backup'!A${2 + i}`, slice);
+    await sheetsValuesUpdate(spreadsheetId, `'Backup'!A${2 + i}`, slice, "RAW");
   }
 }
 
@@ -6474,8 +6503,56 @@ const cloudUpdatedAt = {};
 // and pushing blind is how an old copy used to overwrite a newer one.
 const listenersReady = new Set();
 function syncReady() { return FIRESTORE_COLLECTIONS.every((c) => listenersReady.has(c)); }
+// ---- Keeping out-of-date copies of the app from overwriting team data ----
+// 1. Every upload carries syncAt = the server's own clock at the moment it's
+//    written (serverTimestamp). The Firestore security rules only accept a
+//    write whose syncAt equals the time of that write, so an old copy of the
+//    app — which doesn't add it, or just re-sends an old stored copy — gets
+//    refused by the server, no matter how out of date it is.
+// 2. APP_BUILD: each release's number. The team's shared "appVersion" doc
+//    holds the newest build anyone has opened; a device running an older
+//    build stops uploading (it still works and saves locally) and asks to
+//    reload, so it can never publish changes made by outdated code.
+// Bump APP_BUILD together with CACHE_NAME in sw.js on every release.
+const APP_BUILD = 75;
+const APP_VERSION_DOC_ID = "appVersion";
+state.newestBuild = APP_BUILD;
+function forCloud(rec) {
+  return { ...rec, syncAt: window.firebaseFns.serverTimestamp() };
+}
+function appIsOutdated() { return swUpdateReady || state.newestBuild > APP_BUILD; }
+function startAppVersionWatch() {
+  const { collection, doc, onSnapshot, setDoc } = window.firebaseFns;
+  const ref = doc(collection(window.firebaseDb, "teamConfig"), APP_VERSION_DOC_ID);
+  onSnapshot(ref, (snap) => {
+    const newest = Number(snap.exists() ? snap.data().minBuild : 0) || 0;
+    state.newestBuild = Math.max(APP_BUILD, newest);
+    if (newest < APP_BUILD) {
+      // This is the newest build anyone has opened — tell the team.
+      setDoc(ref, forCloud({ minBuild: APP_BUILD, updatedAt: Date.now() }), { merge: true }).catch(() => {});
+    }
+    renderOutdatedBanner();
+  }, () => {});
+}
+function renderOutdatedBanner() {
+  let el = document.getElementById("outdated-banner");
+  if (!appIsOutdated()) { if (el) el.hidden = true; return; }
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "outdated-banner";
+    el.className = "outdated-banner";
+    el.innerHTML = `<span>This copy of BARP is out of date, so it isn't syncing. Changes are saved on this device and sync after you reload.</span><button type="button" class="btn btn-primary" id="outdated-reload">Reload</button>`;
+    document.body.appendChild(el);
+    el.querySelector("#outdated-reload").addEventListener("click", () => {
+      if (state.guidedRun && !confirm("A game run is in progress. Reload anyway? (Its scores are saved.)")) return;
+      location.reload();
+    });
+  }
+  el.hidden = false;
+}
 function syncToTeamDrive() {
   if (!state.firebaseUser) return; // not signed in — nothing to do
+  if (appIsOutdated()) { setSyncStatus("Out of date — reload to sync"); renderOutdatedBanner(); return; }
   if (!syncReady()) { driveSyncQueued = true; return; } // runs once the cloud's current data is in
   if (driveSyncInFlight) { driveSyncQueued = true; return; }
   driveSyncInFlight = true;
@@ -6489,6 +6566,7 @@ function syncToTeamDrive() {
     });
 }
 async function performFirestoreSync() {
+  if (appIsOutdated()) throw new Error("this copy of BARP is out of date — reload it first");
   // Dedupe locally before gathering anything to push, so we never write a
   // duplicate up to the team in the first place — see dedupeAttachmentsByName
   // and dedupeRunGroupsByName for why these happen (two teammates adding
@@ -6507,7 +6585,7 @@ async function performFirestoreSync() {
       const mine = rec.updatedAt || 0;
       // Only push what the cloud doesn't have yet, or has an older copy of.
       if (known.has(key) && mine <= known.get(key)) continue;
-      writes.push(setDoc(doc(collection(db, storeName), key), rec).then(() => {
+      writes.push(setDoc(doc(collection(db, storeName), key), forCloud(rec)).then(() => {
         if (!known.has(key) || known.get(key) < mine) known.set(key, mine);
       }));
     }
@@ -6521,6 +6599,8 @@ async function performFirestoreSync() {
 // exact same rules.
 async function mergeRemoteRecord(storeName, remote, known) {
   if (!remote || remote.id == null) return null;
+  remote = { ...remote };
+  delete remote.syncAt; // upload stamp checked by the security rules — not part of the record
   const remoteAt = remote.updatedAt || 0;
   known.set(String(remote.id), remoteAt);
   const local = await dbGet(storeName, remote.id);
@@ -6530,12 +6610,21 @@ async function mergeRemoteRecord(storeName, remote, known) {
     // offline, or a teammate's device pushed something stale), keep
     // it and send it back up to fix the cloud.
     if (localAt > remoteAt) return "repush";
-    if (localAt === remoteAt && recordsMatch(local, remote)) return null; // already have exactly this
-    if (localAt === 0 && remoteAt === 0) {
-      // Both copies are from before updatedAt existed — fall back to
-      // the old rule: don't let an older copy undo a delete/restore.
-      if (local.deleted && !remote.deleted && (local.deletedAt || 0) > (remote.restoredAt || 0)) return "repush";
-      if (!local.deleted && remote.deleted && (local.restoredAt || 0) > (remote.deletedAt || 0)) return "repush";
+    if (localAt === remoteAt) {
+      if (recordsMatch(local, remote)) return null; // already have exactly this
+      if (localAt === 0) {
+        // Both copies are from before updatedAt existed — the old rule
+        // still applies: don't let an older copy undo a delete/restore.
+        if (local.deleted && !remote.deleted && (local.deletedAt || 0) > (remote.restoredAt || 0)) return "repush";
+        if (!local.deleted && remote.deleted && (local.restoredAt || 0) > (remote.deletedAt || 0)) return "repush";
+        if (remote.deleted && !local.deleted && (remote.deletedAt || 0) > (local.restoredAt || 0)) { await dbPutRaw(storeName, remote); return "changed"; }
+      }
+      // Same edit time but different content: there's no telling which is
+      // right, so keep what this device has. (Any real edit gets a fresh
+      // updatedAt and wins normally — this tie only happens with old copies,
+      // and accepting them is how a stale app overwrote everyone's
+      // attachment names.)
+      return null;
     }
   }
   await dbPutRaw(storeName, remote); // as-is: it's the cloud's change, not a new local one
@@ -6547,7 +6636,7 @@ async function mergeRemoteRecord(storeName, remote, known) {
 // listeners. Gives up quietly after `timeoutMs` (e.g. no signal) — the live
 // listeners keep syncing on their own either way.
 async function syncNowWithServer(timeoutMs = 8000) {
-  if (!state.firebaseUser || !window.firebaseDb || !syncReady()) return;
+  if (!state.firebaseUser || !window.firebaseDb || !syncReady() || appIsOutdated()) return;
   const { collection, getDocsFromServer } = window.firebaseFns;
   const work = (async () => {
     // Push first (waiting out any push already running), so nothing made on
@@ -6566,6 +6655,71 @@ async function syncNowWithServer(timeoutMs = 8000) {
     }
   })();
   await Promise.race([work.catch(() => {}), new Promise((r) => setTimeout(r, timeoutMs))]);
+}
+// One-time repair for the Dec 2026 incident: an old copy of the app synced
+// and put back August-era attachment names/numbers/Run links, undeleted a
+// deleted attachment, and added 8 blank Runs holding 14 old missions. This
+// puts the 12/4 values back. An attachment is only touched if nobody has
+// edited it since the team's 12/18 backup (REPAIR_CUTOFF), so a real edit
+// made after that is never overwritten; once repaired, its new updatedAt is
+// past the cutoff, so it's left alone after that.
+const DEC2026_REPAIR_CUTOFF = 1797633413301;
+const DEC2026_ATTACHMENTS = {
+  "3aa8b797-54ac-49e6-b386-e7c7d05f66da": { name: "Check leaves", order: 0, number: 1, runGroupIds: ["dc6b3687-3f84-4efb-b759-786153f3c382"], combined: false },
+  "0a0f42ce-44bf-4d88-9b30-a750d27ef8d7": { name: "Tree", order: 1, number: 2, runGroupIds: ["bec2d045-3f5e-4905-b88f-89cde9f4c5db"], combined: false },
+  "3cc4f21e-a192-447d-a3d5-d15a0bae57b6": { name: "House", order: 2, number: 3, runGroupIds: ["6d0a6588-dfc0-4fde-b9f1-e46323b4677e"], combined: false },
+  "a092b160-7f6c-4eac-88a4-fab807015089": { name: "Leaves", order: 3, number: 4, runGroupIds: ["6673a208-60f1-48e0-a350-32407995bb0c"], combined: false },
+  "aeb83778-3b48-4033-9144-a7cc03b74a5d": { name: "Drone", order: 4, number: 5, runGroupIds: ["52c7cbd2-6c0d-4dfb-9aff-973ec2eac13a"], combined: false },
+  "191ff8a2-3235-42ce-8382-71a2774f3f4c": { name: "Ring", order: 5, number: 6, runGroupIds: ["c4995374-f665-4757-9fd9-17ec51d8e8fa"], combined: false },
+  "3bc7ae1c-c35d-4f36-8f2e-a90b491159bf": { name: "Species and Fungus", order: 6, number: 7, runGroupIds: ["660836b7-1154-4a95-b620-cc40256d4865"], combined: false },
+  "002452b7-10f5-45b8-8f96-d952bf9e14b8": { name: "Delivery", order: 7, number: 8, runGroupIds: ["3933f07c-d029-4d8d-b7ec-73ecfce58db3"], combined: false },
+  "21d54e7c-f6ad-488d-9dca-844a545fda61": { order: 9, number: 10, runGroupIds: [], combined: true, deleted: true, deletedAt: 1794264632545 },
+};
+const DEC2026_BAD_RUN_GROUPS = new Set([
+  "8cd04175-a5a0-4282-af04-12289d69e047", "b2536514-d9a4-44da-984a-eb1de0e2be65", "be6351c6-5d33-41af-84cf-2596692797ab", "c2b42ef0-3b8d-4ce9-9d6e-cd7291a311a9",
+  "c4ef7f65-570e-4db5-9526-13721f1c0dd9", "d4ff5187-4884-4810-ac80-3c99a9107252", "dc2b07eb-f0fc-41ac-9ea4-e9aafd409635", "e68b3b7f-2414-46b2-b5ea-1097a66620e7",
+]);
+const DEC2026_BAD_MISSIONS = new Set([
+  "010e8682-869d-48f9-94f0-add787b32d8d", "1f80aa31-632a-4ba4-8f4c-5c7878d490af", "229ef9ec-ae06-4539-af00-e95fa33dc7cf", "2592e4e1-a555-41e8-b6ee-aa6dc365fcf1",
+  "2b608ecb-a97e-4c9e-97ca-80ce2f023acd", "32077e25-4807-4b32-ae79-10f621c5cf93", "3bab94cd-5439-477d-bd00-c157b43ae601", "648bad4f-6e9c-4ea3-a962-cd238fe2c649",
+  "b8cd76ae-ff07-4564-901e-9e181d2a1732", "bdb9c009-f7e9-4a62-b882-a45bb6ab6ab1", "c26a156b-36f2-4e14-ae26-02ce2c0f08d9", "cb79aeab-0660-4a5e-bb18-f520860f588b",
+  "d22d2b27-7647-4b2e-bbbc-59411c0c3b4c", "ea70397b-a363-4897-a8da-fa5abb8e8e5a",
+]);
+async function repairDec2026Incident() {
+  const untouchedSince = (rec) => (rec.updatedAt || 0) <= DEC2026_REPAIR_CUTOFF;
+  let changed = false;
+  for (const a of await dbGetAll("attachments")) {
+    const fix = DEC2026_ATTACHMENTS[a.id];
+    if (!fix || !untouchedSince(a)) continue;
+    const fixed = { ...a, ...fix };
+    if (!fix.deleted) { delete fixed.deleted; delete fixed.deletedAt; }
+    if (recordsMatch(a, fixed)) continue;
+    await dbPut("attachments", fixed);
+    changed = true;
+  }
+  // The blank Runs and old missions are junk whenever they were last saved
+  // (cancelling a Runs edit re-saves them with a new time), so these don't
+  // use the cutoff. They're kept only if someone named the Run, moved the
+  // mission into a real Run, or restored it from trash on purpose.
+  const now = Date.now();
+  for (const g of await dbGetAll("runGroups")) {
+    if (!DEC2026_BAD_RUN_GROUPS.has(g.id) || g.deleted || g.restoredAt || (g.name || "").trim()) continue;
+    await dbPut("runGroups", { ...g, deleted: true, deletedAt: now });
+    changed = true;
+  }
+  for (const m of await dbGetAll("missions")) {
+    if (!DEC2026_BAD_MISSIONS.has(m.id) || m.deleted || m.restoredAt) continue;
+    if (m.runGroupId && !DEC2026_BAD_RUN_GROUPS.has(m.runGroupId)) continue;
+    await dbPut("missions", { ...m, deleted: true, deletedAt: now });
+    changed = true;
+  }
+  if (changed) {
+    await renumberAttachments();
+    await loadAttachments();
+    await loadRunGroups();
+    await loadMissions();
+    renderRunGroups();
+  }
 }
 // Live listeners: a teammate's change lands here automatically, no polling.
 // This also fires once immediately with everything already in the
@@ -6592,6 +6746,9 @@ function startFirestoreListeners() {
       if (changed) await refreshAfterRemoteChange(storeName);
       // Once every collection's current data is in, push whatever this
       // device changed while it was offline (or before signing in).
+      if (firstSnapshot && syncReady() && !appIsOutdated()) {
+        try { await repairDec2026Incident(); } catch (e) { showErrorBanner(`Data repair failed: ${e.message}`); }
+      }
       if (repush || (firstSnapshot && syncReady())) syncToTeamDrive();
       setSyncStatus("Connected");
     }, (e) => { setSyncStatus("Sync failed — will retry on the next change."); showErrorBanner(`Team sync listener failed: ${e.message}`); });
@@ -6631,7 +6788,7 @@ async function purgeOldTrash() {
     if (keptTasks.length !== (m.tasks || []).length) {
       m.tasks = keptTasks;
       await dbPut("missions", m);
-      if (state.firebaseUser) { try { await window.firebaseFns.setDoc(window.firebaseFns.doc(window.firebaseFns.collection(window.firebaseDb, "missions"), String(m.id)), m); } catch (e) {} }
+      if (state.firebaseUser) { try { await window.firebaseFns.setDoc(window.firebaseFns.doc(window.firebaseFns.collection(window.firebaseDb, "missions"), String(m.id)), forCloud(m)); } catch (e) {} }
     }
   }
 }

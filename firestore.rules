@@ -1,0 +1,22 @@
+rules_version = '2';
+
+// BARP's Firestore security rules. These are NOT deployed from this file —
+// paste them into Firebase console → Firestore Database → Rules → Publish.
+//
+// Signed-in users can read everything. A write is only accepted when it
+// carries syncAt equal to the moment of that write (the app sets it with
+// serverTimestamp() on every upload — see forCloud() in app.js). An old
+// copy of the app either doesn't send syncAt at all or re-sends an old
+// stored one, so the server refuses it: an outdated app can no longer
+// overwrite the team's data, however old it is.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{collectionName}/{docId} {
+      allow read: if request.auth != null;
+      allow create, update: if request.auth != null
+        && request.resource.data.syncAt == request.time;
+      // Only used to purge trash older than 30 days.
+      allow delete: if request.auth != null;
+    }
+  }
+}

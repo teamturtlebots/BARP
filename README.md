@@ -26,6 +26,11 @@ A PWA needs `https://` to be installable. The free option for a student project 
 
 (Netlify Drop / Vercel also work if you'd rather drag-and-drop than use git.)
 
+### Keeping old copies of the app from overwriting team data
+
+- **Every release:** bump `APP_BUILD` in `app.js` and `CACHE_NAME` in `sw.js` together. Once anyone opens the new build, every older copy stops uploading and shows a "This copy of BARP is out of date" bar with a Reload button. It still saves on the device, and those changes sync after the reload.
+- **Firestore rules:** paste [firestore.rules](firestore.rules) into Firebase console → Firestore → Rules → Publish. Only do this after the new build is live and everyone has reloaded. The rules make the server refuse any write that wasn't stamped by the server at the moment it was sent, so an old copy can't replay stale data even if it never sees the version check.
+
 ## 2. Install it on a phone
 
 **Android (Chrome):** open the URL → **⋮** menu → **Add to Home screen**.
