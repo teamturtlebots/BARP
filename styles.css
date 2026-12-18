@@ -1006,7 +1006,13 @@ input[type="checkbox"].switch:checked::after { transform: translateX(18px); }
 .run-details-row input[type="time"] { -webkit-appearance: none; appearance: none; }
 
 /* --- "This copy is out of date" banner (sync paused until reload) --- */
-.outdated-banner { position: fixed; left: 12px; right: 12px; bottom: calc(12px + env(safe-area-inset-bottom, 0px)); z-index: 3000; display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-radius: 12px; background: var(--ink-deep); color: var(--paper); box-shadow: 0 6px 24px rgba(0, 0, 0, 0.3); font-size: 0.9rem; line-height: 1.35; }
+.outdated-banner { position: fixed; left: 12px; right: 12px; bottom: calc(12px + env(safe-area-inset-bottom, 0px)); z-index: 3000; }
 .outdated-banner[hidden] { display: none; }
-.outdated-banner span { flex: 1; min-width: 0; }
-.outdated-banner .btn { flex: none; }
+.outdated-card { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-radius: 12px; background: var(--ink-deep); color: var(--paper); box-shadow: 0 6px 24px rgba(0, 0, 0, 0.3); font-size: 0.9rem; line-height: 1.35; }
+.outdated-card span { flex: 1; min-width: 0; }
+.outdated-card .btn { flex: none; }
+/* Full-screen version: covers and blocks the whole app until reloaded. */
+.outdated-banner.outdated-blocking { inset: 0; display: flex; align-items: center; justify-content: center; padding: 24px; background: rgba(0, 0, 0, 0.6); }
+.outdated-blocking[hidden] { display: none; }
+.outdated-blocking .outdated-card { flex-direction: column; text-align: center; max-width: 340px; padding: 22px 20px; font-size: 1rem; }
+.outdated-blocking .outdated-card .btn { width: 100%; }

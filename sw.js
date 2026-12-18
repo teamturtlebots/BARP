@@ -1,5 +1,7 @@
 // Bump this when you change any cached file so phones pick up the update.
-const CACHE_NAME = "barp-v75";
+// Keep the number equal to APP_BUILD in app.js — the app reads it from here
+// to tell whether a newer version is live.
+const CACHE_NAME = "barp-v76";
 const ASSETS = [
   "./",
   "./index.html",
@@ -48,6 +50,9 @@ self.addEventListener("fetch", (event) => {
   // with "already exists" / "No sheet with id" errors.
   const CACHEABLE_CDNS = ["https://www.gstatic.com", "https://cdn.jsdelivr.net"];
   if (url.origin !== self.location.origin && !CACHEABLE_CDNS.includes(url.origin)) return;
+  // The app's "is a newer version live?" check reads this file — it must
+  // always come straight from the server, never from the cache.
+  if (url.pathname.endsWith("/sw.js")) return;
   const isAppShell = url.origin === self.location.origin && APP_SHELL.some((p) => url.pathname.endsWith(p.replace("./", "")) || (p === "./" && (url.pathname === "/" || url.pathname.endsWith("/"))));
 
   if (isAppShell) {

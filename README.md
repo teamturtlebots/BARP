@@ -28,7 +28,7 @@ A PWA needs `https://` to be installable. The free option for a student project 
 
 ### Keeping old copies of the app from overwriting team data
 
-- **Every release:** bump `APP_BUILD` in `app.js` and `CACHE_NAME` in `sw.js` together. Once anyone opens the new build, every older copy stops uploading and shows a "This copy of BARP is out of date" bar with a Reload button. It still saves on the device, and those changes sync after the reload.
+- **Every release:** bump `APP_BUILD` in `app.js` and `CACHE_NAME` in `sw.js` to the same number (e.g. `76` and `"barp-v76"`). Each open copy of the app checks `sw.js` on the server when it opens, when it comes back on screen, and every 5 minutes. If a newer build is live, it stops uploading and covers the app with a Reload screen. If a game run, an iteration, or a score edit is in progress, it shows a small bar instead and waits until that's saved. Anything already saved stays on the device and syncs after the reload.
 - **Firestore rules:** paste [firestore.rules](firestore.rules) into Firebase console → Firestore → Rules → Publish. Only do this after the new build is live and everyone has reloaded. The rules make the server refuse any write that wasn't stamped by the server at the moment it was sent, so an old copy can't replay stale data even if it never sees the version check.
 
 ## 2. Install it on a phone

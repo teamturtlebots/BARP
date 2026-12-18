@@ -2,12 +2,26 @@
 
 // ---------- Service worker ----------
 // A page left open for days keeps running the code it loaded with, even after
-// a new version is published. So: check for a new version whenever the app
-// comes back to the screen, and once one has installed, this page counts as
-// out of date (stops uploading, asks to reload) — see appIsOutdated().
-let swUpdateReady = false;
+// a new version is published. So whenever the app opens or comes back to the
+// screen (and every few minutes while it's open), it asks the server which
+// build is live — read from CACHE_NAME in sw.js — and if that's newer than
+// this page's APP_BUILD, this page counts as out of date (stops uploading,
+// asks to reload) — see appIsOutdated(). This checks the build number itself
+// rather than waiting for the new service worker to take over: the app's own
+// files always load fresh from the network, so by the time a new service
+// worker takes over, the page is usually already the new version.
+let liveBuild = 0;
+async function checkLiveBuild() {
+  try {
+    const res = await fetch(`sw.js?check=${Date.now()}`, { cache: "no-store" });
+    if (!res.ok) return;
+    const m = (await res.text()).match(/barp-v(\d+)/);
+    if (!m) return;
+    liveBuild = Number(m[1]);
+    if (typeof renderOutdatedBanner === "function") renderOutdatedBanner();
+  } catch (e) { /* offline — check again later */ }
+}
 if ("serviceWorker" in navigator) {
-  const hadController = !!navigator.serviceWorker.controller; // false on the very first install — that's not an update
   window.addEventListener("load", () => {
     navigator.serviceWorker.register("sw.js").then((reg) => {
       document.addEventListener("visibilitychange", () => {
@@ -15,12 +29,11 @@ if ("serviceWorker" in navigator) {
       });
     }).catch(() => {});
   });
-  navigator.serviceWorker.addEventListener("controllerchange", () => {
-    if (!hadController) return;
-    swUpdateReady = true;
-    if (typeof renderOutdatedBanner === "function") renderOutdatedBanner();
-  });
 }
+window.addEventListener("load", checkLiveBuild);
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") checkLiveBuild(); });
+window.addEventListener("online", checkLiveBuild);
+setInterval(() => { if (document.visibilityState === "visible") checkLiveBuild(); }, 5 * 60 * 1000);
 
 // ---------- IndexedDB helper ----------
 const DB_NAME = "barp-db-v1";
@@ -1261,12 +1274,11 @@ function renderAttachmentsSetup() {
       const combined = realAttachments.filter((a) => a.combined);
       const attRowHTML = async (att) => {
         const count = await iterationCount(att.id);
-        const runNames = (att.runGroupIds || []).map((gid) => state.runGroups.find((g) => g.id === gid)).filter(Boolean).map(runGroupDisplayName);
         return `<div class="mission-row" data-att-id="${att.id}">
           ${att.photo ? `<img class="att-thumb" src="${att.photo}" alt="">` : ""}
           <div class="m-info">
             <div class="m-name">#${esc(att.number)} ${esc(att.name)}</div>
-            <div class="m-sub">${count} iteration${count === 1 ? "" : "s"} logged${runNames.length ? ` &middot; ${runNames.map(esc).join(", ")}` : ""}</div>
+            <div class="m-sub">${count} iteration${count === 1 ? "" : "s"} logged</div>
           </div>
         </div>`;
       };
@@ -1352,17 +1364,6 @@ function openAttachmentModal(att) {
     <h2>${isEdit ? (att.isBaseRobot ? "Edit Base Robot" : "Edit attachment") : "New attachment"}</h2>
     <div class="field"><label>Name</label><input class="text-input" id="m-att-name" type="text" value="${isEdit ? (att.isBaseRobot ? "Base Robot" : esc(att.name)) : ""}" placeholder="e.g. Coral claw" ${att && att.isBaseRobot ? "disabled" : ""}></div>
     <div class="field">
-      <label>Used in which Run(s)?</label>
-      <p class="empty-sub" style="margin:0 0 6px;">Pick one or more, or leave all unchecked if this attachment got combined with another one for a Run.</p>
-      <div class="checkbox-list">
-        ${state.runGroups.length ? state.runGroups.map((g) => `
-          <label class="checkbox-row checkbox-row-standalone">
-            <input type="checkbox" data-gid="${g.id}" ${isEdit && (att.runGroupIds || []).includes(g.id) ? "checked" : ""}> ${esc(runGroupDisplayName(g))}
-          </label>
-        `).join("") : `<p class="empty-sub">No Runs set up yet.</p>`}
-      </div>
-    </div>
-    <div class="field">
       <label>Picture (optional)</label>
       <div class="photo-preview-wrap" id="att-photo-preview-wrap">${pendingAttPhoto ? `<img class="photo-preview" src="${pendingAttPhoto}">` : ""}</div>
       <div class="camera-view" id="att-camera-view" hidden>
@@ -1409,7 +1410,6 @@ function openAttachmentModal(att) {
     await persistPendingAttachmentOrder();
     const record = isEdit ? att : { id: crypto.randomUUID(), order: state.attachments.length, number: state.attachments.length + 1 };
     record.name = name;
-    record.runGroupIds = Array.from(document.querySelectorAll("#modal-box [data-gid]:checked")).map((el) => el.dataset.gid);
     record.photo = pendingAttPhoto;
     const combinedEl = document.getElementById("m-att-combined");
     if (combinedEl) record.combined = combinedEl.checked;
@@ -6513,14 +6513,16 @@ function syncReady() { return FIRESTORE_COLLECTIONS.every((c) => listenersReady.
 //    holds the newest build anyone has opened; a device running an older
 //    build stops uploading (it still works and saves locally) and asks to
 //    reload, so it can never publish changes made by outdated code.
-// Bump APP_BUILD together with CACHE_NAME in sw.js on every release.
-const APP_BUILD = 75;
+// Bump APP_BUILD together with CACHE_NAME in sw.js on every release — they
+// must be the same number ("barp-v76" ↔ 76): the out-of-date check compares
+// the two (see checkLiveBuild).
+const APP_BUILD = 76;
 const APP_VERSION_DOC_ID = "appVersion";
 state.newestBuild = APP_BUILD;
 function forCloud(rec) {
   return { ...rec, syncAt: window.firebaseFns.serverTimestamp() };
 }
-function appIsOutdated() { return swUpdateReady || state.newestBuild > APP_BUILD; }
+function appIsOutdated() { return liveBuild > APP_BUILD || state.newestBuild > APP_BUILD; }
 function startAppVersionWatch() {
   const { collection, doc, onSnapshot, setDoc } = window.firebaseFns;
   const ref = doc(collection(window.firebaseDb, "teamConfig"), APP_VERSION_DOC_ID);
@@ -6534,21 +6536,53 @@ function startAppVersionWatch() {
     renderOutdatedBanner();
   }, () => {});
 }
+// An out-of-date copy covers the whole app with a Reload screen, so nobody
+// can keep using it. The exception is something half-done that a reload
+// would interrupt: a game run (until it's saved or cancelled), an iteration
+// being logged (until it's saved), or a saved run's scores being edited.
+// Those get a small bar instead, and the full screen appears the moment
+// they're finished.
+function unfinishedWork() {
+  if (state.guidedRun) return "game run";
+  if (state.iterFlow) return "iteration";
+  if (state.breakdown?.editing) return "edit";
+  return null;
+}
+let outdatedRecheckTimer = null;
 function renderOutdatedBanner() {
   let el = document.getElementById("outdated-banner");
   if (!appIsOutdated()) { if (el) el.hidden = true; return; }
   if (!el) {
     el = document.createElement("div");
     el.id = "outdated-banner";
-    el.className = "outdated-banner";
-    el.innerHTML = `<span>This copy of BARP is out of date, so it isn't syncing. Changes are saved on this device and sync after you reload.</span><button type="button" class="btn btn-primary" id="outdated-reload">Reload</button>`;
+    el.setAttribute("role", "alertdialog");
+    el.innerHTML = `<div class="outdated-card"><span id="outdated-text"></span><button type="button" class="btn btn-primary" id="outdated-reload">Reload</button></div>`;
     document.body.appendChild(el);
     el.querySelector("#outdated-reload").addEventListener("click", () => {
-      if (state.guidedRun && !confirm("A game run is in progress. Reload anyway? (Its scores are saved.)")) return;
+      const work = unfinishedWork();
+      const warning = work === "game run" ? "A game run is in progress. Reload anyway? (Scores entered so far are saved.)"
+        : work === "iteration" ? "You're in the middle of logging an iteration — reloading now loses it. Reload anyway?"
+        : work === "edit" ? "You have unsaved score edits — reloading now loses them. Reload anyway?" : null;
+      if (warning && !confirm(warning)) return;
       location.reload();
     });
   }
+  const work = unfinishedWork();
+  el.className = work ? "outdated-banner" : "outdated-banner outdated-blocking";
+  el.querySelector("#outdated-text").textContent = !work
+    ? "A newer version of BARP is out. Reload to keep using the app — anything you've saved is kept and syncs after reloading."
+    : work === "game run" ? "A newer version of BARP is out. Save this game run, then reload."
+    : work === "iteration" ? "A newer version of BARP is out. Save this iteration, then reload."
+    : "A newer version of BARP is out. Save your edits, then reload.";
   el.hidden = false;
+  if (work && !outdatedRecheckTimer) {
+    outdatedRecheckTimer = setInterval(() => {
+      if (unfinishedWork()) return;
+      clearInterval(outdatedRecheckTimer);
+      outdatedRecheckTimer = null;
+      renderOutdatedBanner();
+    }, 1000);
+  }
 }
 function syncToTeamDrive() {
   if (!state.firebaseUser) return; // not signed in — nothing to do
